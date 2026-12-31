@@ -90,6 +90,19 @@ func (u *OpenAIBackendAPI) WithBaseURL(baseURL string) *OpenAIBackendAPI {
 	return u
 }
 
+func (u *OpenAIBackendAPI) EffectiveThinkingEffort(effort string) string {
+	if value := ConvertThinkingEffort(effort); value != "" {
+		return value
+	}
+	return ConvertThinkingEffort(u.options.DefaultThinkingEffort)
+}
+
+// Return a per-retry copy so an empty effort cannot reapply the configured default.
+func (u OpenAIBackendAPI) WithoutDefaultThinkingEffort() *OpenAIBackendAPI {
+	u.options.DefaultThinkingEffort = ""
+	return &u
+}
+
 // MemorySettings 表示 ChatGPT 官网 /backend-api/settings/user 返回的记忆开关状态。
 // m3m 为记忆总开关；m3m_opted_out 为上游伴随返回的退出标记（按需保留）。
 type MemorySettings struct {
@@ -655,11 +668,7 @@ func (u *OpenAIBackendAPI) conversationPayload(messages []map[string]any, model 
 	if len(hints) > 0 {
 		payload["system_hints"] = hints
 	}
-	value := ConvertThinkingEffort(effort)
-	if value == "" {
-		value = ConvertThinkingEffort(u.options.DefaultThinkingEffort)
-	}
-	if value != "" {
+	if value := u.EffectiveThinkingEffort(effort); value != "" {
 		payload["thinking_effort"] = value
 	}
 	if search {

@@ -130,7 +130,8 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 		callLog.Add("已选择上游账号", map[string]any{"account_email": email})
 		client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithBaseURL(s.accounts.backendBaseURL).WithAccountID(account.AccountID).WithUsage(callLog.usageSink())
 		emitted := false
-		callLog.Add("开始准备上游请求", map[string]any{"model": backendModel, "thinking_effort": effort, "search": search})
+		attemptEffort := client.EffectiveThinkingEffort(effort)
+		callLog.Add("开始准备上游请求", map[string]any{"model": backendModel, "thinking_effort": attemptEffort, "search": search})
 		raw, clean := "", ""
 		onDelta := func(value string) error {
 			emitted = true
@@ -152,12 +153,42 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 			}
 			return nil
 		}
-		conversationID, err = client.StartConversation(ctx, messages, backendModel, effort, nil, search, onDelta)
-		if !emitted && ctx.Err() == nil && s.config.SystemPrompt == "" && invalidConversationBody(err) {
-			if turn, ok := singleTextTurn(messages); ok {
-				callLog.Add("上游拒绝多消息请求，保留上下文并按单轮文本重试", map[string]any{"message_count": len(messages)})
+		start := func() (string, error) {
+			return client.StartConversation(ctx, messages, backendModel, attemptEffort, nil, search, onDelta)
+		}
+		rejected := func() bool { return !emitted && ctx.Err() == nil && invalidConversationBody(err) }
+		conversationID, err = start()
+		if rejected() && backendModel == "auto" && attemptEffort != "" && onlyTextMessages(messages) {
+			shape := conversationShape(messages)
+			shape["original_thinking_effort"] = attemptEffort
+			callLog.Add("上游拒绝请求，保留原始消息并移除推理强度重试", shape)
+			client = client.WithoutDefaultThinkingEffort()
+			attemptEffort = ""
+			conversationID, err = start()
+			if err == nil {
+				callLog.Add("移除推理强度后请求成功", nil)
+			}
+		}
+		if rejected() {
+			shape := conversationShape(messages)
+			shape["thinking_effort"] = attemptEffort
+			switch {
+			case s.config.SystemPrompt != "":
+				callLog.Add("上游拒绝请求，保留全局系统提示词，未合并消息", shape)
+			case len(messages) < 2:
+				callLog.Add("上游拒绝单条消息，未合并消息", shape)
+			default:
+				turn, ok := singleTextTurn(messages)
+				if !ok {
+					callLog.Add("上游拒绝请求，消息包含附件或不支持的内容，未合并消息", shape)
+					break
+				}
+				callLog.Add("上游拒绝多消息请求，保留上下文并按单轮文本重试", shape)
 				messages = turn
-				conversationID, err = client.StartConversation(ctx, messages, backendModel, effort, nil, search, onDelta)
+				conversationID, err = start()
+				if invalidConversationBody(err) {
+					callLog.Add("单轮文本仍被上游拒绝", conversationShape(messages))
+				}
 			}
 		}
 		if err == nil {

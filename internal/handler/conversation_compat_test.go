@@ -29,13 +29,14 @@ func TestConversationCompatibility(t *testing.T) {
 		case "/backend-api/sentinel/chat-requirements/finalize":
 			fmt.Fprint(w, `{"token":"test-only"}`)
 		case "/backend-api/f/conversation":
-			attempts.Add(1)
+			attempt := attempts.Add(1)
 			var p struct {
 				Messages []struct {
 					Author  struct{ Role string }
 					Content struct{ Parts []string }
 				}
-				Model string
+				Model  string
+				Effort json.RawMessage `json:"thinking_effort"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
 				t.Error(err)
@@ -46,17 +47,38 @@ func TestConversationCompatibility(t *testing.T) {
 			for _, m := range p.Messages {
 				roles = append(roles, m.Author.Role)
 			}
-			t.Logf("model=%s roles=%v", p.Model, roles)
-			if len(p.Messages) != 1 || p.Messages[0].Author.Role != "user" || len(p.Messages[0].Content.Parts) == 0 || p.Messages[0].Content.Parts[0] == "reject" {
+			t.Logf("model=%s roles=%v effort=%s", p.Model, roles, string(p.Effort))
+			// In these cases only the effort field triggers a rejection.
+			var allText strings.Builder
+			for _, m := range p.Messages {
+				allText.WriteString(strings.Join(m.Content.Parts, ""))
+			}
+			prompt := allText.String()
+			effortCase := strings.Contains(prompt, "effort-probe")
+			if strings.Contains(prompt, "accept-high") && string(p.Effort) != `"high"` {
+				t.Error("original request lost requested effort")
+			}
+			if effortCase {
+				if p.Model != "auto" || attempt == 1 && string(p.Effort) != `"high"` || attempt > 1 && p.Effort != nil {
+					t.Errorf("unexpected retry model or effort")
+				}
+				if strings.Contains(allText.String(), "with-tools") && (strings.Join(roles, ",") != "system,system,user" || !strings.Contains(allText.String(), "test_tool") || !strings.Contains(allText.String(), "instructions")) {
+					t.Error("retry changed tools or instructions")
+				}
+			}
+			reject := len(p.Messages) != 1 || p.Messages[0].Author.Role != "user" || len(p.Messages[0].Content.Parts) == 0 || strings.Contains(prompt, "reject")
+			if effortCase {
+				reject = p.Effort != nil || strings.Contains(prompt, "reject")
+			}
+			if reject {
 				w.WriteHeader(422)
 				fmt.Fprint(w, `{"detail":"Invalid conversation body"}`)
 				return
 			}
-			prompt := p.Messages[0].Content.Parts[0]
 			if !strings.Contains(prompt, "你好") {
 				t.Error("missing question")
 			}
-			if attempts.Load() == 2 && (!strings.Contains(prompt, "test_tool") || !strings.Contains(prompt, "instructions")) {
+			if !effortCase && attempt == 2 && (!strings.Contains(prompt, "test_tool") || !strings.Contains(prompt, "instructions")) {
 				t.Error("lost tool or instructions")
 			}
 			fmt.Fprint(w, "data: {\"conversation_id\":\"test\",\"message\":{\"author\":{\"role\":\"assistant\"},\"content\":{\"content_type\":\"text\",\"parts\":[\"收到\"]}}}\n\ndata: [DONE]\n\n")
@@ -90,11 +112,23 @@ func TestConversationCompatibility(t *testing.T) {
 		{"cc-nonstream", "responses", "你好", true, false, 200, 2},
 		{"rejected", "responses", "reject", false, true, 422, 1},
 		{"chat-rejected", "chat/completions", "reject", false, true, 422, 1},
+		{"cc-retry-rejected", "chat/completions", "reject", true, true, 422, 2},
+		{"auto-high", "chat/completions", "你好 effort-probe", false, true, 200, 2},
+		{"auto-high-tools", "chat/completions", "你好 effort-probe with-tools", true, true, 200, 2},
+		{"auto-high-default", "responses", "你好 effort-probe", false, false, 200, 2},
+		{"auto-high-accepted", "chat/completions", "你好 accept-high", false, true, 200, 1},
+		{"auto-high-rejected", "chat/completions", "你好 effort-probe reject", true, true, 422, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			attempts.Store(0)
 			turns := []any{gin.H{"role": "user", "content": tc.input}}
 			body := gin.H{"model": "auto", "stream": tc.stream}
+			if tc.name == "auto-high-default" {
+				cfg.ThinkingEffort = "high"
+				defer func() { cfg.ThinkingEffort = "" }()
+			} else if strings.HasPrefix(tc.name, "auto-high") {
+				body["reasoning_effort"] = "high"
+			}
 			if tc.tools {
 				body["tools"] = []any{gin.H{"type": "function", "name": "test_tool", "parameters": gin.H{"type": "object"}}}
 				if tc.path == "responses" {
@@ -110,6 +144,16 @@ func TestConversationCompatibility(t *testing.T) {
 			}
 			rec := doJSONRequest(env.engine, "POST", "/v1/"+tc.path, env.adminHeader, body)
 			text := rec.Body.String()
+			if tc.name == "cc-retry-rejected" {
+				records, _, err := env.repo.Logs(t.Context(), "", "", 1, 1)
+				if err != nil || len(records) != 1 {
+					t.Fatalf("read logs: %v", err)
+				}
+				events, err := json.Marshal(records[0].Detail["events"])
+				if err != nil || !strings.Contains(string(events), "单轮文本仍被上游拒绝") || !strings.Contains(string(events), "longest_chars") || strings.Contains(string(events), "test_tool") {
+					t.Fatalf("unexpected retry metadata: %s", events)
+				}
+			}
 			t.Logf("HTTP %d calls=%d content=%v", rec.Code, attempts.Load(), strings.Contains(text, "收到"))
 			if rec.Code != tc.status || attempts.Load() != tc.calls || tc.status == 200 && (!strings.Contains(text, "收到") || tc.stream && !strings.Contains(text, "[DONE]")) || tc.status == 422 && (!strings.Contains(text, "Invalid conversation body") || strings.Contains(text, "[DONE]")) {
 				t.Errorf("unexpected response %.240s", text)
