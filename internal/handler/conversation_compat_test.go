@@ -54,6 +54,21 @@ func TestConversationCompatibility(t *testing.T) {
 				allText.WriteString(strings.Join(m.Content.Parts, ""))
 			}
 			prompt := allText.String()
+			lengthProbe := strings.Contains(prompt, "length-probe")
+			if lengthProbe && (!strings.Contains(prompt, "after-merge") || len(p.Messages) == 1) {
+				t.Logf("attempt=%d bytes=%d", attempt, len(prompt))
+				// This threshold is for the mock only.
+				if len(prompt) > 4096 || strings.Contains(prompt, "always-long") {
+					w.WriteHeader(http.StatusRequestEntityTooLarge)
+					fmt.Fprint(w, `{"detail":{"message":"你提交的消息过长，请修改后重新提交。","code":"message_length_exceeds_limit"}}`)
+					return
+				}
+				for _, value := range []string{"test_tool", "instructions", "required", "path", "你好"} {
+					if !strings.Contains(prompt, value) {
+						t.Errorf("lost %q after compaction", value)
+					}
+				}
+			}
 			effortCase := strings.Contains(prompt, "effort-probe")
 			if strings.Contains(prompt, "accept-high") && string(p.Effort) != `"high"` {
 				t.Error("original request lost requested effort")
@@ -67,6 +82,9 @@ func TestConversationCompatibility(t *testing.T) {
 				}
 			}
 			reject := len(p.Messages) != 1 || p.Messages[0].Author.Role != "user" || len(p.Messages[0].Content.Parts) == 0 || strings.Contains(prompt, "reject")
+			if lengthProbe && !strings.Contains(prompt, "after-merge") {
+				reject = false
+			}
 			if effortCase {
 				reject = p.Effort != nil || strings.Contains(prompt, "reject")
 			}
@@ -117,6 +135,10 @@ func TestConversationCompatibility(t *testing.T) {
 		{"auto-high-tools", "chat/completions", "你好 effort-probe with-tools", true, true, 200, 2},
 		{"auto-high-default", "responses", "你好 effort-probe", false, false, 200, 2},
 		{"auto-high-accepted", "chat/completions", "你好 accept-high", false, true, 200, 1},
+		{"length-chat", "chat/completions", "你好 length-probe", true, true, 200, 2},
+		{"length-after-merge", "responses", "你好 length-probe after-merge", true, true, 200, 3},
+		{"length-no-tools", "chat/completions", "你好 length-probe always-long", false, true, 413, 1},
+		{"length-still-long", "responses", "你好 length-probe always-long", true, false, 413, 2},
 		{"auto-high-rejected", "chat/completions", "你好 effort-probe reject", true, true, 422, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -131,6 +153,15 @@ func TestConversationCompatibility(t *testing.T) {
 			}
 			if tc.tools {
 				body["tools"] = []any{gin.H{"type": "function", "name": "test_tool", "parameters": gin.H{"type": "object"}}}
+				if strings.HasPrefix(tc.name, "length-") {
+					tool := gin.H{"name": "test_tool", "description": strings.Repeat("长工具说明", 4096), "parameters": gin.H{"type": "object", "required": []string{"path"}, "properties": gin.H{"path": gin.H{"type": "string"}}}}
+					if tc.path == "chat/completions" {
+						tool = gin.H{"type": "function", "function": tool}
+					} else {
+						tool["type"] = "function"
+					}
+					body["tools"] = []any{tool}
+				}
 				if tc.path == "responses" {
 					body["instructions"] = "instructions"
 				} else {
@@ -144,6 +175,9 @@ func TestConversationCompatibility(t *testing.T) {
 			}
 			rec := doJSONRequest(env.engine, "POST", "/v1/"+tc.path, env.adminHeader, body)
 			text := rec.Body.String()
+			if tc.status == 413 && (!strings.Contains(text, "message_length_exceeds_limit") || strings.Contains(text, "[DONE]")) {
+				t.Errorf("lost 413 details: %.240s", text)
+			}
 			if tc.name == "cc-retry-rejected" {
 				records, _, err := env.repo.Logs(t.Context(), "", "", 1, 1)
 				if err != nil || len(records) != 1 {

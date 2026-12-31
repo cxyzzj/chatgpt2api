@@ -83,7 +83,10 @@ func NewAIService(accounts *AccountService, catalog *CatalogService, images *Ima
 	return &AIService{accounts: accounts, catalog: catalog, images: images, logs: logs, proxy: proxy, config: config, cache: map[string]cachedProtocol{}}
 }
 
-func (s *AIService) Text(ctx context.Context, modelName string, messages []map[string]any, effort string, search bool, delta func(string) error, callLog *CallLog) (string, error) {
+func (s *AIService) Text(ctx context.Context, modelName string, input protocol.TextInput, effort string, search bool, delta func(string) error, callLog *CallLog) (string, error) {
+	messages := input.Messages
+	compacted := false
+	merged := false
 	if modelName == "" {
 		modelName = s.config.DefaultModel
 	}
@@ -154,7 +157,31 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 			return nil
 		}
 		start := func() (string, error) {
-			return client.StartConversation(ctx, messages, backendModel, attemptEffort, nil, search, onDelta)
+			id, failure := client.StartConversation(ctx, messages, backendModel, attemptEffort, nil, search, onDelta)
+			if !conversationTooLong(failure) || emitted || ctx.Err() != nil {
+				return id, failure
+			}
+			before := conversationShape(messages)
+			before["merged"] = merged
+			if !compacted && onlyTextMessages(input.Messages) {
+				if shorter, ok := compactTextInput(input, merged); ok {
+					compacted = true
+					messages = shorter
+					before["compact_chars"] = conversationShape(messages)["text_chars"]
+					callLog.Add("上游提示消息过长，精简工具说明后重试", before)
+					id, failure = client.StartConversation(ctx, messages, backendModel, attemptEffort, nil, search, onDelta)
+					if failure == nil {
+						callLog.Add("精简工具说明后请求成功", nil)
+					}
+					if !conversationTooLong(failure) {
+						return id, failure
+					}
+					before = conversationShape(messages)
+					before["merged"] = merged
+				}
+			}
+			callLog.Add("消息过长，已停止重试，请减少工具或缩短上下文", before)
+			return id, failure
 		}
 		rejected := func() bool { return !emitted && ctx.Err() == nil && invalidConversationBody(err) }
 		conversationID, err = start()
@@ -185,6 +212,7 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 				}
 				callLog.Add("上游拒绝多消息请求，保留上下文并按单轮文本重试", shape)
 				messages = turn
+				merged = true
 				conversationID, err = start()
 				if invalidConversationBody(err) {
 					callLog.Add("单轮文本仍被上游拒绝", conversationShape(messages))

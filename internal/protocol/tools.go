@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 type ToolCall struct {
@@ -28,10 +29,76 @@ type toolXMLParameter struct {
 	Text    string `xml:",chardata"`
 }
 
-func WithToolPrompt(messages []map[string]any, tools any, choice any) []map[string]any {
+// TextInput retains the original tool definitions locally so only the generated
+// tool prompt can be shortened after a length error. Never parse user text as tools.
+type TextInput struct {
+	Messages      []map[string]any
+	tools, choice any
+}
+
+func PrepareText(messages []map[string]any, tools, choice any) TextInput {
+	prompt := toolPrompt(tools, choice, false)
+	if prompt == "" {
+		return TextInput{Messages: messages}
+	}
+	return TextInput{
+		Messages: append([]map[string]any{{"role": "system", "content": prompt}}, messages...),
+		tools:    tools, choice: choice,
+	}
+}
+
+func (in TextInput) CompactTools() ([]map[string]any, bool) {
+	if in.tools == nil || len(in.Messages) == 0 {
+		return nil, false
+	}
+	original, _ := in.Messages[0]["content"].(string)
+	short := toolPrompt(in.tools, in.choice, true)
+	if short == "" || len(short) >= len(original) {
+		return nil, false
+	}
+	return append([]map[string]any{{"role": "system", "content": short}}, in.Messages[1:]...), true
+}
+
+// Limit prose, not the schema. In particular, properties named "description"
+// and enum values are data, not documentation.
+func compactSchema(schema any) any {
+	obj, ok := schema.(map[string]any)
+	if !ok {
+		return schema
+	}
+	out := make(map[string]any, len(obj))
+	for k, v := range obj {
+		switch k {
+		case "description", "examples", "$comment":
+			continue
+		case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas":
+			if fields, ok := v.(map[string]any); ok {
+				next := make(map[string]any, len(fields))
+				for name, field := range fields {
+					next[name] = compactSchema(field)
+				}
+				v = next
+			}
+		case "items", "contains", "additionalProperties", "not", "if", "then", "else", "propertyNames", "unevaluatedProperties":
+			v = compactSchema(v)
+		case "anyOf", "oneOf", "allOf", "prefixItems":
+			if list, ok := v.([]any); ok {
+				next := make([]any, len(list))
+				for i, item := range list {
+					next[i] = compactSchema(item)
+				}
+				v = next
+			}
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func toolPrompt(tools any, choice any, compact bool) string {
 	items, ok := tools.([]any)
 	if !ok || len(items) == 0 {
-		return messages
+		return ""
 	}
 	blocks := strings.Builder{}
 	for _, raw := range items {
@@ -58,11 +125,24 @@ func WithToolPrompt(messages []map[string]any, tools any, choice any) []map[stri
 		if description == nil {
 			description = tool["description"]
 		}
-		encoded, _ := json.Marshal(schema)
-		blocks.WriteString("Tool: " + name + "\nDescription: " + fmt.Sprint(description) + "\nParameters: " + string(encoded) + "\n")
+		desc, _ := description.(string)
+		if compact {
+			schema = compactSchema(schema)
+			if utf8.RuneCountInString(desc) > 120 {
+				desc = string([]rune(desc)[:120]) + "…"
+			}
+		}
+		blocks.WriteString("Tool: " + name + "\n")
+		if desc != "" {
+			blocks.WriteString("Description: " + desc + "\n")
+		}
+		blocks.WriteString("Parameters: ")
+		encoder := json.NewEncoder(&blocks)
+		encoder.SetEscapeHTML(false)
+		_ = encoder.Encode(schema)
 	}
 	if blocks.Len() == 0 {
-		return messages
+		return ""
 	}
 	required := choice == "any" || choice == "tool" || choice == "function" || choice == "required"
 	if value, ok := choice.(map[string]any); ok {
@@ -76,7 +156,7 @@ func WithToolPrompt(messages []map[string]any, tools any, choice any) []map[stri
 		requirement = "You must call one or more provided tools."
 	}
 	prompt := "The client provides these tools:\n" + blocks.String() + requirement + "\nTo call tools, output only: <tool_calls><tool_call><tool_name>NAME</tool_name><parameters><PARAM>VALUE</PARAM></parameters></tool_call></tool_calls>"
-	return append([]map[string]any{{"role": "system", "content": prompt}}, messages...)
+	return prompt
 }
 
 func ParseToolCalls(text string) []ToolCall {

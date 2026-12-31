@@ -68,7 +68,8 @@ func (h *AIHandler) chat(c *gin.Context) {
 	}
 	functionTools := hasFunctionTools(body["tools"])
 	messages = h.service.PrepareMessages(messages)
-	messages = protocol.WithToolPrompt(messages, body["tools"], body["tool_choice"])
+	input := protocol.PrepareText(messages, body["tools"], body["tool_choice"])
+	messages = input.Messages
 	stream, _ := body["stream"].(bool)
 	effort := thinkingEffort(body)
 	search := protocol.WebSearchRequested(body) && !protocol.HasUnsupportedTools(body["tools"], map[string]bool{"web_search": true, "web_search_preview": true, "web_search_preview_2025_03_11": true})
@@ -135,7 +136,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 		if functionTools {
 			onDelta = toolStream.push
 		}
-		text, err := h.service.Text(c.Request.Context(), model, messages, effort, search, onDelta, callLog)
+		text, err := h.service.Text(c.Request.Context(), model, input, effort, search, onDelta, callLog)
 		if err != nil {
 			if !streamOut.started {
 				writeTextError(c, err)
@@ -172,7 +173,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 		return
 	}
 	id, created := service.NewID("chatcmpl-"), time.Now().Unix()
-	text, err := h.service.Text(c.Request.Context(), model, messages, effort, search, nil, callLog)
+	text, err := h.service.Text(c.Request.Context(), model, input, effort, search, nil, callLog)
 	if err != nil {
 		writeTextError(c, err)
 		return
@@ -231,7 +232,8 @@ func (h *AIHandler) responses(c *gin.Context) {
 	}
 	functionTools := hasFunctionTools(body["tools"])
 	messages = h.service.PrepareMessages(messages)
-	messages = protocol.WithToolPrompt(messages, body["tools"], body["tool_choice"])
+	input := protocol.PrepareText(messages, body["tools"], body["tool_choice"])
+	messages = input.Messages
 	stream, _ := body["stream"].(bool)
 	search := protocol.ResponseSearchRequested(body) && !protocol.HasUnsupportedTools(body["tools"], map[string]bool{"function": true, "image_generation": true, "web_search": true, "web_search_preview": true, "web_search_preview_2025_03_11": true})
 	if search {
@@ -317,7 +319,7 @@ func (h *AIHandler) responses(c *gin.Context) {
 		if functionTools {
 			onDelta = toolStream.push
 		}
-		text, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, onDelta, callLog)
+		text, err := h.service.Text(c.Request.Context(), model, input, thinkingEffort(body), search, onDelta, callLog)
 		if err != nil {
 			if !streamOut.started {
 				writeTextError(c, err)
@@ -376,7 +378,7 @@ func (h *AIHandler) responses(c *gin.Context) {
 		}
 	}
 	id, created := service.NewID("resp_"), time.Now().Unix()
-	text, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, nil, callLog)
+	text, err := h.service.Text(c.Request.Context(), model, input, thinkingEffort(body), search, nil, callLog)
 	if err != nil {
 		writeTextError(c, err)
 		return
@@ -408,7 +410,8 @@ func (h *AIHandler) messages(c *gin.Context) {
 		return
 	}
 	messages = h.service.PrepareMessages(messages)
-	messages = protocol.WithToolPrompt(messages, body["tools"], body["tool_choice"])
+	input := protocol.PrepareText(messages, body["tools"], body["tool_choice"])
+	messages = input.Messages
 	stream, _ := body["stream"].(bool)
 	id := service.NewID("msg_")
 	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "Messages", question, time.Now())
@@ -416,7 +419,7 @@ func (h *AIHandler) messages(c *gin.Context) {
 		startSSE(c)
 		writeAnthropic(c, "message_start", gin.H{"type": "message_start", "message": gin.H{"id": id, "type": "message", "role": "assistant", "content": []any{}, "model": model, "stop_reason": nil, "usage": gin.H{"input_tokens": service.CountMessageTokens(messages, model), "output_tokens": 0}}})
 		if hasFunctionTools(body["tools"]) {
-			text, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), false, nil, callLog)
+			text, err := h.service.Text(c.Request.Context(), model, input, thinkingEffort(body), false, nil, callLog)
 			if err != nil {
 				writeAnthropic(c, "error", gin.H{"type": "error", "error": gin.H{"type": "upstream_error", "message": err.Error()}})
 				return
@@ -447,7 +450,7 @@ func (h *AIHandler) messages(c *gin.Context) {
 		}
 		writeAnthropic(c, "content_block_start", gin.H{"type": "content_block_start", "index": 0, "content_block": gin.H{"type": "text", "text": ""}})
 		output := strings.Builder{}
-		_, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), false, func(delta string) error {
+		_, err := h.service.Text(c.Request.Context(), model, input, thinkingEffort(body), false, func(delta string) error {
 			output.WriteString(delta)
 			writeAnthropic(c, "content_block_delta", gin.H{"type": "content_block_delta", "index": 0, "delta": gin.H{"type": "text_delta", "text": delta}})
 			return nil
@@ -461,7 +464,7 @@ func (h *AIHandler) messages(c *gin.Context) {
 		}
 		return
 	}
-	text, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), false, nil, callLog)
+	text, err := h.service.Text(c.Request.Context(), model, input, thinkingEffort(body), false, nil, callLog)
 	if err != nil {
 		writeError(c, http.StatusBadGateway, err)
 		return

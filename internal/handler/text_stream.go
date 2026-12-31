@@ -39,7 +39,7 @@ func (s *textStream) start() {
 func writeTextError(c *gin.Context, err error) {
 	status := http.StatusBadGateway
 	var up *upstream.UpstreamHTTPError
-	if errors.As(err, &up) && up.StatusCode == http.StatusUnprocessableEntity {
+	if errors.As(err, &up) && (up.StatusCode == http.StatusUnprocessableEntity || up.StatusCode == http.StatusRequestEntityTooLarge) {
 		status = up.StatusCode
 	}
 	c.JSON(status, gin.H{"error": gin.H{"message": err.Error(), "type": "upstream_error"}, "detail": gin.H{"error": err.Error()}})

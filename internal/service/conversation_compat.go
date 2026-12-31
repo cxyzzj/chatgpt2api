@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/basketikun/chatgpt2api/internal/protocol"
 	"github.com/basketikun/chatgpt2api/internal/upstream"
 )
 
@@ -27,6 +28,27 @@ func conversationShape(messages []map[string]any) map[string]any {
 		longest = max(longest, size)
 	}
 	return map[string]any{"message_count": len(messages), "roles": roles, "text_chars": chars, "longest_chars": longest}
+}
+
+func conversationTooLong(err error) bool {
+	var rejection *upstream.UpstreamHTTPError
+	if !errors.As(err, &rejection) || rejection.StatusCode != http.StatusRequestEntityTooLarge || rejection.Context != "/backend-api/f/conversation" {
+		return false
+	}
+	var body struct{ Detail struct{ Code string } }
+	return json.Unmarshal([]byte(rejection.Body), &body) == nil && body.Detail.Code == "message_length_exceeds_limit"
+}
+
+// Always regenerate from the original messages, even when a 422 already caused a merge.
+func compactTextInput(input protocol.TextInput, merged bool) ([]map[string]any, bool) {
+	messages, ok := input.CompactTools()
+	if !ok {
+		return nil, false
+	}
+	if merged {
+		return singleTextTurn(messages)
+	}
+	return messages, true
 }
 
 func invalidConversationBody(err error) bool {
@@ -86,10 +108,12 @@ func singleTextTurn(messages []map[string]any) ([]map[string]any, bool) {
 	if last.Role != "user" && last.Role != "tool" {
 		return nil, false
 	}
-	data, err := json.Marshal(transcript)
-	if err != nil {
+	var prompt strings.Builder
+	prompt.WriteString("Continue the following JSON conversation as the assistant. Respond to the final turn.\n")
+	encoder := json.NewEncoder(&prompt)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(transcript); err != nil {
 		return nil, false
 	}
-	prompt := "Continue the following JSON conversation as the assistant. Respond to the final turn.\n" + string(data)
-	return []map[string]any{{"role": "user", "content": prompt}}, true
+	return []map[string]any{{"role": "user", "content": strings.TrimSuffix(prompt.String(), "\n")}}, true
 }
