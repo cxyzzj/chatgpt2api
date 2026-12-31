@@ -128,11 +128,11 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 		}
 		callLog.Update(map[string]any{"account_email": email})
 		callLog.Add("已选择上游账号", map[string]any{"account_email": email})
-		client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID).WithUsage(callLog.usageSink())
+		client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithBaseURL(s.accounts.backendBaseURL).WithAccountID(account.AccountID).WithUsage(callLog.usageSink())
 		emitted := false
 		callLog.Add("开始准备上游请求", map[string]any{"model": backendModel, "thinking_effort": effort, "search": search})
 		raw, clean := "", ""
-		conversationID, err = client.StartConversation(ctx, messages, backendModel, effort, nil, search, func(value string) error {
+		onDelta := func(value string) error {
 			emitted = true
 			if search {
 				raw += value
@@ -151,7 +151,15 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 				return delta(value)
 			}
 			return nil
-		})
+		}
+		conversationID, err = client.StartConversation(ctx, messages, backendModel, effort, nil, search, onDelta)
+		if !emitted && ctx.Err() == nil && s.config.SystemPrompt == "" && invalidConversationBody(err) {
+			if turn, ok := singleTextTurn(messages); ok {
+				callLog.Add("上游拒绝多消息请求，保留上下文并按单轮文本重试", map[string]any{"message_count": len(messages)})
+				messages = turn
+				conversationID, err = client.StartConversation(ctx, messages, backendModel, effort, nil, search, onDelta)
+			}
+		}
 		if err == nil {
 			s.accounts.MarkTextUsed(ctx, token)
 			if s.config.Account.RemoveConversation && conversationID != "" {

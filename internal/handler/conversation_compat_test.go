@@ -1,0 +1,141 @@
+package handler
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/basketikun/chatgpt2api/internal/config"
+	"github.com/basketikun/chatgpt2api/internal/repository"
+	"github.com/basketikun/chatgpt2api/internal/service"
+	"github.com/gin-gonic/gin"
+)
+
+// Model a backend that accepts studio-style turns but rejects multi-message bodies.
+// This is a simulated validation rule, not an assertion about the live service.
+func TestConversationCompatibility(t *testing.T) {
+	var attempts atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			fmt.Fprint(w, "<html></html>")
+		case "/backend-api/sentinel/chat-requirements/prepare", "/backend-api/f/conversation/prepare":
+			fmt.Fprint(w, "{}")
+		case "/backend-api/sentinel/chat-requirements/finalize":
+			fmt.Fprint(w, `{"token":"test-only"}`)
+		case "/backend-api/f/conversation":
+			attempts.Add(1)
+			var p struct {
+				Messages []struct {
+					Author  struct{ Role string }
+					Content struct{ Parts []string }
+				}
+				Model string
+			}
+			if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+				t.Error(err)
+				w.WriteHeader(400)
+				return
+			}
+			roles := []string{}
+			for _, m := range p.Messages {
+				roles = append(roles, m.Author.Role)
+			}
+			t.Logf("model=%s roles=%v", p.Model, roles)
+			if len(p.Messages) != 1 || p.Messages[0].Author.Role != "user" || len(p.Messages[0].Content.Parts) == 0 || p.Messages[0].Content.Parts[0] == "reject" {
+				w.WriteHeader(422)
+				fmt.Fprint(w, `{"detail":"Invalid conversation body"}`)
+				return
+			}
+			prompt := p.Messages[0].Content.Parts[0]
+			if !strings.Contains(prompt, "你好") {
+				t.Error("missing question")
+			}
+			if attempts.Load() == 2 && (!strings.Contains(prompt, "test_tool") || !strings.Contains(prompt, "instructions")) {
+				t.Error("lost tool or instructions")
+			}
+			fmt.Fprint(w, "data: {\"conversation_id\":\"test\",\"message\":{\"author\":{\"role\":\"assistant\"},\"content\":{\"content_type\":\"text\",\"parts\":[\"收到\"]}}}\n\ndata: [DONE]\n\n")
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer backend.Close()
+	env := setupAccountMemoryEnv(t, backend.URL, "")
+	email := "test@example.com"
+	_, _, err := env.repo.SaveAccounts(t.Context(), []repository.Account{{AccessToken: makeMemoryTestJWT(email, "test", "client", time.Now().Add(time.Hour*24)), Email: &email, Type: "plus", Status: "正常", CreatedAt: time.Now().UTC().Format(time.RFC3339)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{DefaultModel: "auto", ImageModelName: "test-image"}
+	logs := service.NewLogService(env.repo)
+	ai := service.NewAIService(env.accountSvc, nil, nil, logs, service.NewProxyService(cfg), cfg)
+	v1 := env.engine.Group("/v1", Identity(service.NewAuthService(env.repo, "admin-secret")))
+	NewAIHandler(ai, logs, nil, nil, cfg).RegisterRoutes(v1)
+	for _, tc := range []struct {
+		name, path    string
+		input         any
+		tools, stream bool
+		status        int
+		calls         int32
+	}{
+		{"studio", "responses", "你好", false, true, 200, 1},
+		{"cc-responses", "responses", "你好", true, true, 200, 2},
+		{"cc-chat", "chat/completions", "你好", true, true, 200, 2},
+		{"cc-nonstream", "responses", "你好", true, false, 200, 2},
+		{"rejected", "responses", "reject", false, true, 422, 1},
+		{"chat-rejected", "chat/completions", "reject", false, true, 422, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempts.Store(0)
+			turns := []any{gin.H{"role": "user", "content": tc.input}}
+			body := gin.H{"model": "auto", "stream": tc.stream}
+			if tc.tools {
+				body["tools"] = []any{gin.H{"type": "function", "name": "test_tool", "parameters": gin.H{"type": "object"}}}
+				if tc.path == "responses" {
+					body["instructions"] = "instructions"
+				} else {
+					turns = append([]any{gin.H{"role": "system", "content": "instructions"}}, turns...)
+				}
+			}
+			if tc.path == "responses" {
+				body["input"] = turns
+			} else {
+				body["messages"] = turns
+			}
+			rec := doJSONRequest(env.engine, "POST", "/v1/"+tc.path, env.adminHeader, body)
+			text := rec.Body.String()
+			t.Logf("HTTP %d calls=%d content=%v", rec.Code, attempts.Load(), strings.Contains(text, "收到"))
+			if rec.Code != tc.status || attempts.Load() != tc.calls || tc.status == 200 && (!strings.Contains(text, "收到") || tc.stream && !strings.Contains(text, "[DONE]")) || tc.status == 422 && (!strings.Contains(text, "Invalid conversation body") || strings.Contains(text, "[DONE]")) {
+				t.Errorf("unexpected response %.240s", text)
+			}
+		})
+	}
+}
+
+func TestToolTextStream(t *testing.T) {
+	var output strings.Builder
+	stream := toolTextStream{send: func(s string) { output.WriteString(s) }}
+	stream.push("你好")
+	if output.String() != "你好" {
+		t.Fatal("text was buffered")
+	}
+	stream.push("！<tool_")
+	stream.push("calls><tool_call>test</tool_call></tool_calls>")
+	stream.finish("你好！<tool_calls><tool_call>test</tool_call></tool_calls>", true)
+	if output.String() != "你好！" {
+		t.Fatal(output.String())
+	}
+	output.Reset()
+	stream = toolTextStream{send: func(s string) { output.WriteString(s) }}
+	stream.push("a < b")
+	stream.finish("a < b", false)
+	if output.String() != "a < b" {
+		t.Fatal(output.String())
+	}
+}

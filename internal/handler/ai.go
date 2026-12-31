@@ -123,52 +123,43 @@ func (h *AIHandler) chat(c *gin.Context) {
 			return
 		}
 		id, created := service.NewID("chatcmpl-"), time.Now().Unix()
-		startSSE(c)
-		events := []gin.H{}
-		emit := func(event gin.H) {
-			events = append(events, event)
-			writeSSE(c, event)
-		}
+		streamOut := textStream{c: c}
+		emit := streamOut.emit
 		emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]string{"role": "assistant"}, "finish_reason": nil}}})
-		output := strings.Builder{}
-		success := true
+		chunk := func(delta gin.H, finish any) {
+			emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{gin.H{"index": 0, "delta": delta, "finish_reason": finish}}})
+		}
+		send := func(value string) { streamOut.start(); chunk(gin.H{"content": value}, nil) }
+		toolStream := toolTextStream{send: send}
+		onDelta := func(value string) error { send(value); return nil }
 		if functionTools {
-			text, err := h.service.Text(c.Request.Context(), model, messages, effort, search, nil, callLog)
-			output.WriteString(text)
-			calls := protocol.ParseToolCalls(text)
-			if err != nil {
-				success = false
-				emit(gin.H{"error": gin.H{"message": err.Error(), "type": "upstream_error"}})
-			} else {
-				delta := gin.H{"content": protocol.VisibleToolText(text)}
+			onDelta = toolStream.push
+		}
+		text, err := h.service.Text(c.Request.Context(), model, messages, effort, search, onDelta, callLog)
+		if err != nil {
+			if !streamOut.started {
+				writeTextError(c, err)
+				return
+			}
+			emit(gin.H{"error": gin.H{"message": err.Error(), "type": "upstream_error"}})
+		} else {
+			streamOut.start()
+			reason := "stop"
+			if functionTools {
+				calls := protocol.ParseToolCalls(text)
+				toolStream.finish(text, len(calls) > 0)
 				if len(calls) > 0 {
-					delta["tool_calls"] = openAIToolCalls(calls)
-				}
-				emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}})
-				reason := "stop"
-				if len(calls) > 0 {
+					chunk(gin.H{"tool_calls": openAIToolCalls(calls)}, nil)
 					reason = "tool_calls"
 				}
-				emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": reason}}})
 			}
-		} else {
-			_, err := h.service.Text(c.Request.Context(), model, messages, effort, search, func(delta string) error {
-				output.WriteString(delta)
-				emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]string{"content": delta}, "finish_reason": nil}}})
-				return nil
-			}, callLog)
-			if err != nil {
-				success = false
-				emit(gin.H{"error": gin.H{"message": err.Error(), "type": "upstream_error"}})
-			} else {
-				emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}})
+			chunk(gin.H{}, reason)
+			if includeUsage {
+				emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{}, "usage": service.CompletionUsage(messages, text, model)})
 			}
-		}
-		if includeUsage {
-			emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{}, "usage": service.CompletionUsage(messages, output.String(), model)})
-		}
-		if success && !search {
-			h.service.StoreProtocol(cacheKey, true, events)
+			if !search {
+				h.service.StoreProtocol(cacheKey, true, streamOut.events)
+			}
 		}
 		c.Writer.WriteString("data: [DONE]\n\n")
 		c.Writer.Flush()
@@ -183,7 +174,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 	id, created := service.NewID("chatcmpl-"), time.Now().Unix()
 	text, err := h.service.Text(c.Request.Context(), model, messages, effort, search, nil, callLog)
 	if err != nil {
-		writeError(c, http.StatusBadGateway, err)
+		writeTextError(c, err)
 		return
 	}
 	message := gin.H{"role": "assistant", "content": text}
@@ -296,73 +287,80 @@ func (h *AIHandler) responses(c *gin.Context) {
 		}
 		id, created := service.NewID("resp_"), time.Now().Unix()
 		itemID := service.NewID("msg_")
-		startSSE(c)
-		events := []gin.H{}
-		emit := func(event gin.H) {
-			events = append(events, event)
-			writeSSE(c, event)
-		}
+		streamOut := textStream{c: c}
+		emit := streamOut.emit
 		emit(responseCreated(id, model, created))
 		outputIndex := 0
-		searchID := ""
+		searchID, query := "", ""
 		if search {
-			query := protocol.SearchQuery(messages)
+			query = protocol.SearchQuery(messages)
 			searchID = service.NewID("ws_")
 			emit(gin.H{"type": "response.output_item.added", "output_index": 0, "item": webSearchItem(query, searchID, "in_progress")})
 			emit(gin.H{"type": "response.web_search_call.in_progress", "output_index": 0, "item_id": searchID})
 			emit(gin.H{"type": "response.web_search_call.searching", "output_index": 0, "item_id": searchID})
 			outputIndex = 1
 		}
-		text := strings.Builder{}
-		if !functionTools {
-			emit(gin.H{"type": "response.output_item.added", "output_index": outputIndex, "item": textOutputItem("", itemID, "in_progress")})
+		added := false
+		addText := func() {
+			if !added {
+				emit(gin.H{"type": "response.output_item.added", "output_index": outputIndex, "item": textOutputItem("", itemID, "in_progress")})
+				added = true
+			}
 		}
-		var err error
+		send := func(delta string) {
+			streamOut.start()
+			addText()
+			emit(gin.H{"type": "response.output_text.delta", "item_id": itemID, "output_index": outputIndex, "content_index": 0, "delta": delta})
+		}
+		toolStream := toolTextStream{send: send}
+		onDelta := func(value string) error { send(value); return nil }
 		if functionTools {
-			var value string
-			value, err = h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, nil, callLog)
-			text.WriteString(value)
-		} else {
-			_, err = h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, func(delta string) error {
-				text.WriteString(delta)
-				emit(gin.H{"type": "response.output_text.delta", "item_id": itemID, "output_index": outputIndex, "content_index": 0, "delta": delta})
-				return nil
-			}, callLog)
+			onDelta = toolStream.push
 		}
+		text, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, onDelta, callLog)
 		if err != nil {
+			if !streamOut.started {
+				writeTextError(c, err)
+				return
+			}
 			emit(gin.H{"type": "error", "error": gin.H{"message": err.Error()}})
 		} else {
-			response := responseObject(id, model, created, text.String(), messages)
+			streamOut.start()
+			response := responseObject(id, model, created, text, messages)
 			items := response["output"].([]any)
+			called := functionTools && response["parallel_tool_calls"] == true
+			visible := text
+			if functionTools {
+				toolStream.finish(text, called)
+				if called {
+					visible = protocol.VisibleToolText(text)
+				}
+			}
+			output := []any{}
 			if search {
-				query := protocol.SearchQuery(messages)
 				searchItem := webSearchItem(query, searchID, "completed")
 				emit(gin.H{"type": "response.web_search_call.completed", "output_index": 0, "item_id": searchID})
 				emit(gin.H{"type": "response.output_item.done", "output_index": 0, "item": searchItem})
-				messageItem := textOutputItem(text.String(), itemID, "completed")
-				emit(gin.H{"type": "response.output_text.done", "item_id": itemID, "output_index": 1, "content_index": 0, "text": text.String()})
-				emit(gin.H{"type": "response.output_item.done", "output_index": 1, "item": messageItem})
-				items = []any{searchItem, messageItem}
-				response = completedResponse(id, model, created, items, responseUsage(messages, text.String(), model), false)
-			} else if functionTools && len(protocol.ParseToolCalls(text.String())) > 0 {
-				for index, item := range items {
-					emit(gin.H{"type": "response.output_item.done", "output_index": index, "item": item})
-				}
-			} else {
-				if functionTools {
-					emit(gin.H{"type": "response.output_item.added", "output_index": 0, "item": textOutputItem("", itemID, "in_progress")})
-					if text.Len() > 0 {
-						emit(gin.H{"type": "response.output_text.delta", "item_id": itemID, "output_index": 0, "content_index": 0, "delta": text.String()})
-					}
-				}
-				emit(gin.H{"type": "response.output_text.done", "item_id": itemID, "output_index": 0, "content_index": 0, "text": text.String()})
-				item := textOutputItem(text.String(), itemID, "completed")
-				emit(gin.H{"type": "response.output_item.done", "output_index": 0, "item": item})
-				response = completedResponse(id, model, created, []any{item}, responseUsage(messages, text.String(), model), false)
+				output = append(output, searchItem)
 			}
+			if !called || added {
+				addText()
+				emit(gin.H{"type": "response.output_text.done", "item_id": itemID, "output_index": outputIndex, "content_index": 0, "text": visible})
+				item := textOutputItem(visible, itemID, "completed")
+				emit(gin.H{"type": "response.output_item.done", "output_index": outputIndex, "item": item})
+				output = append(output, item)
+			}
+			if called {
+				for _, item := range items {
+					emit(gin.H{"type": "response.output_item.done", "output_index": len(output), "item": item})
+					output = append(output, item)
+				}
+			}
+			response["output"] = output
+			response["parallel_tool_calls"] = called
 			emit(gin.H{"type": "response.completed", "response": response})
 			if !search {
-				h.service.StoreProtocol(cacheKey, true, events)
+				h.service.StoreProtocol(cacheKey, true, streamOut.events)
 			}
 		}
 		c.Writer.WriteString("data: [DONE]\n\n")
@@ -380,7 +378,7 @@ func (h *AIHandler) responses(c *gin.Context) {
 	id, created := service.NewID("resp_"), time.Now().Unix()
 	text, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, nil, callLog)
 	if err != nil {
-		writeError(c, http.StatusBadGateway, err)
+		writeTextError(c, err)
 		return
 	}
 	response := responseObject(id, model, created, text, messages)
