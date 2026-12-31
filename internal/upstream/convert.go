@@ -38,6 +38,9 @@ func ConvertThinkingEffort(value string) string {
 
 func (u *OpenAIBackendAPI) convertMessage(ctx context.Context, message map[string]any) (map[string]any, error) {
 	role, _ := message["role"].(string)
+	if role == "developer" {
+		role = "system"
+	}
 	if role == "" {
 		role = "user"
 	}
@@ -50,8 +53,10 @@ func (u *OpenAIBackendAPI) convertMessage(ctx context.Context, message map[strin
 		text := strings.Builder{}
 		for _, raw := range content {
 			item, _ := raw.(map[string]any)
-			if item["type"] == "text" || item["type"] == "input_text" {
-				text.WriteString(fmt.Sprint(item["text"]))
+			if item["type"] == "text" || item["type"] == "input_text" || item["type"] == "output_text" {
+				if value, ok := item["text"].(string); ok {
+					text.WriteString(value)
+				}
 			}
 			if item["type"] == "image" {
 				data, ok := item["data"].([]byte)
@@ -84,6 +89,9 @@ func (u *OpenAIBackendAPI) convertMessage(ctx context.Context, message map[strin
 		}
 	default:
 		return nil, errors.New("only string or list message content is supported")
+	}
+	if len(parts) == 0 || (len(parts) == 1 && parts[0] == "") {
+		return nil, fmt.Errorf("empty or unsupported message content for role %q", role)
 	}
 	contentType := "text"
 	if len(attachments) > 0 {

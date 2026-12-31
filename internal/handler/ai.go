@@ -61,7 +61,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, errors.New("messages or prompt is required"))
 		return
 	}
-	question := protocol.SearchQuery(messages)
+	question := protocol.LogQuestion(messages)
 	if err := decodeMessageImages(c, messages, h.resolver); err != nil {
 		writeError(c, http.StatusBadRequest, err)
 		return
@@ -230,6 +230,10 @@ func (h *AIHandler) responses(c *gin.Context) {
 	}
 	messages := protocol.MessagesFromInput(body["input"], body["instructions"])
 	question := protocol.InputQuestion(body["input"])
+	if len(messages) == 0 {
+		writeError(c, http.StatusBadRequest, errors.New("input 缺少有效的对话消息"))
+		return
+	}
 	if err := decodeMessageImages(c, messages, h.resolver); err != nil {
 		writeError(c, http.StatusBadRequest, err)
 		return
@@ -399,7 +403,7 @@ func (h *AIHandler) messages(c *gin.Context) {
 	if model == "" {
 		model = "auto"
 	}
-	question := protocol.SearchQuery(mapMessages(body["messages"]))
+	question := protocol.LogQuestion(mapMessages(body["messages"]))
 	messages := protocol.AnthropicMessages(body["messages"], body["system"])
 	if err := decodeMessageImages(c, messages, h.resolver); err != nil {
 		writeError(c, http.StatusBadRequest, err)

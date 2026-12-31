@@ -23,7 +23,14 @@ func MessagesFromInput(input any, instructions any) []map[string]any {
 			if !ok {
 				continue
 			}
-			if item["type"] == "function_call_output" {
+			switch item["type"] {
+			case "reasoning", "item_reference":
+				// These are Responses metadata, not user conversation turns.
+				continue
+			case "function_call":
+				result = append(result, map[string]any{"role": "assistant", "content": fmt.Sprintf("Tool call %v: %v(%v)", item["call_id"], item["name"], item["arguments"])})
+				continue
+			case "function_call_output":
 				result = append(result, map[string]any{"role": "user", "content": "Tool result " + fmt.Sprint(item["call_id"]) + ": " + fmt.Sprint(item["output"])})
 				continue
 			}
@@ -38,15 +45,7 @@ func MessagesFromInput(input any, instructions any) []map[string]any {
 			result = append(result, map[string]any{"role": role, "content": content})
 		}
 	case map[string]any:
-		role, _ := value["role"].(string)
-		if role == "" {
-			role = "user"
-		}
-		content := value["content"]
-		if content == nil {
-			content = []any{value}
-		}
-		result = append(result, map[string]any{"role": role, "content": content})
+		return append(result, MessagesFromInput([]any{value}, nil)...)
 	}
 	return result
 }
@@ -165,23 +164,46 @@ func contentText(value any) string {
 	return ""
 }
 
-// InputQuestion extracts the latest user text before function outputs are converted to user messages.
+// LogQuestion removes client context only from the audit preview. Keep the actual request intact.
+func LogQuestion(messages []map[string]any) string {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i]["role"] != "user" {
+			continue
+		}
+		text := strings.TrimSpace(contentText(messages[i]["content"]))
+		for strings.HasPrefix(text, "<system-reminder>") {
+			_, rest, closed := strings.Cut(text, "</system-reminder>")
+			if !closed {
+				text = ""
+				break
+			}
+			text = strings.TrimSpace(rest)
+		}
+		if text != "" {
+			return text
+		}
+	}
+	return ""
+}
+
+// InputQuestion excludes synthetic tool results before converting the input to messages.
 func InputQuestion(input any) string {
+	if item, ok := input.(map[string]any); ok {
+		input = []any{item}
+	}
 	if items, ok := input.([]any); ok && !responseParts(items) {
-		for i := len(items) - 1; i >= 0; i-- {
-			item, _ := items[i].(map[string]any)
+		turns := make([]map[string]any, 0, len(items))
+		for _, raw := range items {
+			item, _ := raw.(map[string]any)
 			if kind, _ := item["type"].(string); kind != "" && kind != "message" {
 				continue
 			}
 			if role, _ := item["role"].(string); role != "" && role != "user" {
 				continue
 			}
-			return contentText(item["content"])
+			turns = append(turns, map[string]any{"role": "user", "content": item["content"]})
 		}
-		return ""
+		return LogQuestion(turns)
 	}
-	if item, ok := input.(map[string]any); ok && item["type"] == "function_call_output" {
-		return ""
-	}
-	return SearchQuery(MessagesFromInput(input, nil))
+	return LogQuestion(MessagesFromInput(input, nil))
 }
