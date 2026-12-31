@@ -50,6 +50,7 @@ type OpenAIBackendOptions struct {
 }
 
 type OpenAIBackendAPI struct {
+	UsageSink    UsageSink
 	baseURL      string
 	accessToken  string
 	accountID    string
@@ -330,7 +331,7 @@ func (u *OpenAIBackendAPI) startConversationWithMessage(ctx context.Context, mes
 		return "", "", err
 	}
 	defer response.Body.Close()
-	return readConversationSSEWithMessage(response.Body, delta, requireText, created)
+	return readMeteredConversation(response.Body, delta, requireText, u.UsageSink, created)
 }
 
 // prepareConversation 在发起对话前换取 conduit token。

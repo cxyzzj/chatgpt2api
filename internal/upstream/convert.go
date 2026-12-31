@@ -116,6 +116,17 @@ func readConversationSSEWithTextRequirement(reader io.Reader, delta func(string)
 // the stream, so callers that need to address that message afterwards (speech
 // synthesis) can skip a second round trip to fetch the conversation.
 func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, requireText bool, createdCallbacks ...func(string) error) (string, string, error) {
+	return readMeteredConversation(reader, delta, requireText, nil, createdCallbacks...)
+}
+func readMeteredConversation(reader io.Reader, delta func(string) error, requireText bool, sink UsageSink, createdCallbacks ...func(string) error) (string, string, error) {
+	var last Usage
+	var reported bool
+	defer func() {
+		if reported {
+			sink(last)
+		}
+	}()
+
 	var created func(string) error
 	if len(createdCallbacks) > 0 {
 		created = createdCallbacks[0]
@@ -132,7 +143,7 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
-		value := strings.TrimPrefix(line, "data: ")
+		value := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if value == "[DONE]" {
 			break
 		}
@@ -149,6 +160,11 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 			}
 		}
 		eventCounts[eventType]++
+		if sink != nil {
+			if usage, ok := eventUsage(event); ok {
+				last, reported = usage, true
+			}
+		}
 		if value := event["error"]; value != nil {
 			upstreamError = fmt.Sprint(value)
 		} else if value := event["error_code"]; value != nil {

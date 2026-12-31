@@ -111,11 +111,12 @@ func SplitRoutes(raw string) []string {
 }
 
 type Identity struct {
-	ID    string
-	Name  string
-	Role  string
-	Plans  []string
-	Routes []string
+	Employee repository.Employee
+	ID       string
+	Name     string
+	Role     string
+	Plans    []string
+	Routes   []string
 }
 
 type AuthService struct {
@@ -172,12 +173,19 @@ func (s *AuthService) Authenticate(ctx context.Context, authorization string, to
 	if err != nil {
 		return Identity{}, err
 	}
+	var employee repository.Employee
+	if item.EmployeeID != "" {
+		employee, err = s.repo.Employee(ctx, item.EmployeeID)
+		if err != nil || !employee.Enabled {
+			return Identity{}, ErrUnauthorized
+		}
+	}
 	if touch {
 		if err := s.repo.TouchAPIKey(ctx, item.ID, time.Now().UTC()); err != nil {
 			return Identity{}, err
 		}
 	}
-	return Identity{ID: item.ID, Name: item.Name, Role: item.Role, Plans: SplitPlans(item.Plan), Routes: SplitRoutes(item.Route)}, nil
+	return Identity{Employee: employee, ID: item.ID, Name: item.Name, Role: item.Role, Plans: SplitPlans(item.Plan), Routes: SplitRoutes(item.Route)}, nil
 }
 
 func (s *AuthService) List(ctx context.Context) ([]repository.APIKey, error) {
@@ -217,6 +225,19 @@ func (s *AuthService) AvailablePlans(ctx context.Context, keys []repository.APIK
 }
 
 func (s *AuthService) Create(ctx context.Context, name string, key string, plan []string, route []string) (repository.APIKey, error) {
+	return s.CreateForEmployee(ctx, name, key, plan, route, "")
+}
+func (s *AuthService) CreateForEmployee(ctx context.Context, name string, key string, plan []string, route []string, employeeID string) (repository.APIKey, error) {
+	if employeeID != "" {
+		e, err := s.repo.Employee(ctx, employeeID)
+		if err != nil || !e.Enabled {
+			return repository.APIKey{}, errors.New("员工不存在或已停用")
+		}
+		key = "sk-" + strings.ReplaceAll(uuid.NewString()+uuid.NewString(), "-", "")
+		if name == "" {
+			name = e.Name + "-" + key[len(key)-8:]
+		}
+	}
 	if key == "" {
 		return repository.APIKey{}, errors.New("请输入新的专用密钥")
 	}
@@ -242,8 +263,12 @@ func (s *AuthService) Create(ctx context.Context, name string, key string, plan 
 	if err != nil {
 		return repository.APIKey{}, err
 	}
-	item := repository.APIKey{ID: strings.ReplaceAll(uuid.NewString(), "-", ""), Name: name, Role: "user", Key: key, Plan: strings.Join(normalizedPlans, ","), Route: strings.Join(normalizedRoutes, ","), Enabled: true, CreatedAt: time.Now().UTC()}
-	return item, s.repo.SaveAPIKey(ctx, item)
+	item := repository.APIKey{EmployeeID: employeeID, ID: strings.ReplaceAll(uuid.NewString(), "-", ""), Name: name, Role: "user", Key: key, Plan: strings.Join(normalizedPlans, ","), Route: strings.Join(normalizedRoutes, ","), Enabled: true, CreatedAt: time.Now().UTC()}
+	stored := item
+	if employeeID != "" {
+		stored.Key = repository.EmployeeKeyDigest(key)
+	}
+	return item, s.repo.SaveAPIKey(ctx, stored)
 }
 
 func (s *AuthService) Update(ctx context.Context, id string, name *string, enabled *bool, key *string, plan []string, route []string) (repository.APIKey, error) {
@@ -261,6 +286,9 @@ func (s *AuthService) Update(ctx context.Context, id string, name *string, enabl
 		}
 	}
 	if key != nil {
+		if item.EmployeeID != "" {
+			return repository.APIKey{}, errors.New("请新建员工密钥并撤销旧密钥")
+		}
 		if *key == "" || *key == s.adminKey {
 			return repository.APIKey{}, errors.New("请输入与管理员密钥不同的新密钥")
 		}

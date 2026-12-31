@@ -6,6 +6,7 @@ import (
 )
 
 type Log struct {
+	EmployeeID string         `gorm:"size:32;not null;default:'';index"`
 	ID         string         `gorm:"type:varchar(32);primaryKey"`
 	Time       time.Time      `gorm:"not null;index:idx_logs_time_status,priority:1"`
 	Status     string         `gorm:"size:16;not null;default:'';index:idx_logs_time_status,priority:2"`
@@ -41,6 +42,7 @@ func (r *Repository) Logs(ctx context.Context, startDate string, endDate string,
 }
 
 func (r *Repository) SaveLog(ctx context.Context, item Log) error {
+	item.EmployeeID, _ = item.Detail["employee_id"].(string)
 	item.Status, item.Model, item.DurationMS = logColumns(item.Detail)
 	return r.db.WithContext(ctx).Save(&item).Error
 }

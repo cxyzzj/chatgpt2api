@@ -98,6 +98,7 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 	if backendModel != "auto" {
 		accountTypes, err = s.catalog.AccountTypesForModel(ctx, backendModel)
 		if err != nil {
+			callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
 			return "", err
 		}
 	}
@@ -127,7 +128,7 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 		}
 		callLog.Update(map[string]any{"account_email": email})
 		callLog.Add("已选择上游账号", map[string]any{"account_email": email})
-		client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID)
+		client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID).WithUsage(callLog.usageSink())
 		emitted := false
 		callLog.Add("开始准备上游请求", map[string]any{"model": backendModel, "thinking_effort": effort, "search": search})
 		raw, clean := "", ""
@@ -170,6 +171,9 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 		s.accounts.RemoveInvalid(ctx, token)
 	}
 	if err == nil {
+		if callLog.identity.Employee.ID != "" {
+			callLog.estimate(CountMessageTokens(messages, modelName), CountTextTokens(output.String(), modelName), 0)
+		}
 		callLog.Update(map[string]any{"conversation_id": conversationID})
 		callLog.Add("上游 SSE 已完成", map[string]any{"conversation_id": conversationID, "output_chars": output.Len()})
 	}
@@ -299,12 +303,12 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 			encoded = append(encoded, base64.StdEncoding.EncodeToString(image))
 		}
 		callLog.Add("请求 Codex 图片生成", map[string]any{"position": index})
-		data, err = chatgpt.NewCodexAPI(activeToken, chatgpt.CodexBaseURL, lease.Proxy, s.proxy).WithAccountID(lease.AccountIDHeader).StartImageGen(ctx, request.Prompt, s.config.Image.CodexModel, s.config.Image.CodexImageModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"))
+		data, err = chatgpt.NewCodexAPI(activeToken, chatgpt.CodexBaseURL, lease.Proxy, s.proxy).WithAccountID(lease.AccountIDHeader).WithUsage(callLog.usageSink()).StartImageGen(ctx, request.Prompt, s.config.Image.CodexModel, s.config.Image.CodexImageModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"))
 		if err != nil && invalidTokenError(err) {
 			refreshed, authFailed, refreshErr := s.accounts.RefreshTokenAfter401(ctx, lease)
 			if refreshErr == nil && refreshed != "" && refreshed != activeToken {
 				activeToken = refreshed
-				data, err = chatgpt.NewCodexAPI(activeToken, chatgpt.CodexBaseURL, lease.Proxy, s.proxy).WithAccountID(lease.AccountIDHeader).StartImageGen(ctx, request.Prompt, s.config.Image.CodexModel, s.config.Image.CodexImageModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"))
+				data, err = chatgpt.NewCodexAPI(activeToken, chatgpt.CodexBaseURL, lease.Proxy, s.proxy).WithAccountID(lease.AccountIDHeader).WithUsage(callLog.usageSink()).StartImageGen(ctx, request.Prompt, s.config.Image.CodexModel, s.config.Image.CodexImageModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"))
 			} else if authFailed {
 				s.accounts.MarkInvalidIfTokenMatches(ctx, lease.AccountID, activeToken, err.Error())
 				imageErr := newImageError(err)
@@ -363,7 +367,7 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 			}
 			return msg
 		}
-		client := chatgpt.NewOpenAIBackendAPI(activeToken, lease.Proxy, s.proxy, s.config).WithAccountID(lease.AccountIDHeader)
+		client := chatgpt.NewOpenAIBackendAPI(activeToken, lease.Proxy, s.proxy, s.config).WithAccountID(lease.AccountIDHeader).WithUsage(callLog.usageSink())
 		callLog.Add("请求上游对话", map[string]any{"position": index, "model": s.config.DefaultModel})
 		policyText := strings.Builder{}
 		conversationID, err = client.StartConversation(ctx, []map[string]any{buildMessage()}, s.config.DefaultModel, "", []string{"picture_v2"}, false, func(value string) error {
@@ -374,7 +378,7 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 			refreshed, authFailed, refreshErr := s.accounts.RefreshTokenAfter401(ctx, lease)
 			if refreshErr == nil && refreshed != "" && refreshed != activeToken {
 				activeToken = refreshed
-				client = chatgpt.NewOpenAIBackendAPI(activeToken, lease.Proxy, s.proxy, s.config).WithAccountID(lease.AccountIDHeader)
+				client = chatgpt.NewOpenAIBackendAPI(activeToken, lease.Proxy, s.proxy, s.config).WithAccountID(lease.AccountIDHeader).WithUsage(callLog.usageSink())
 				policyText.Reset()
 				conversationID, err = client.StartConversation(ctx, []map[string]any{buildMessage()}, s.config.DefaultModel, "", []string{"picture_v2"}, false, func(value string) error {
 					policyText.WriteString(value)
@@ -499,6 +503,7 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 	if request.Model == "" || request.Model == "auto" {
 		request.Model = s.config.ImageModelName
 	}
+	callLog.Update(map[string]any{"model": request.Model})
 	if !s.IsImageModel(request.Model) {
 		err := newImageError(fmt.Errorf("unsupported image model, supported models: %s", s.config.ImageModelName))
 		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
@@ -575,6 +580,10 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 		}
 		callLog.Save("调用失败", "failed", detail)
 		return nil, err
+	}
+	if callLog.identity.Employee.ID != "" {
+		in, out, _ := imageTaskUsage(request, results)
+		callLog.estimate(in, out, len(results))
 	}
 	urls := make([]string, 0, len(results))
 	for _, result := range results {

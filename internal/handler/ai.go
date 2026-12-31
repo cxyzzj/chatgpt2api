@@ -61,6 +61,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, errors.New("messages or prompt is required"))
 		return
 	}
+	question := protocol.SearchQuery(messages)
 	if err := decodeMessageImages(c, messages, h.resolver); err != nil {
 		writeError(c, http.StatusBadRequest, err)
 		return
@@ -79,8 +80,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 	if options, ok := body["stream_options"].(map[string]any); ok {
 		includeUsage, _ = options["include_usage"].(bool)
 	}
-	requestData, _ := json.Marshal(messages)
-	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "文本生成", string(requestData), time.Now())
+	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "文本生成", question, time.Now())
 	if h.service.IsImageModel(model) || imageModalityRequested(body["modalities"]) {
 		id, created := service.NewID("chatcmpl-"), time.Now().Unix()
 		request := imageRequestFromMessages(messages, model, body, requestBaseURL(c))
@@ -119,7 +119,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 			}
 			c.Writer.WriteString("data: [DONE]\n\n")
 			c.Writer.Flush()
-			callLog.Save("命中缓存", "success", nil)
+			callLog.Save("命中缓存", "success", map[string]any{"cache_hit": true})
 			return
 		}
 		id, created := service.NewID("chatcmpl-"), time.Now().Unix()
@@ -177,7 +177,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 	var cached gin.H
 	if !search && h.service.CachedProtocol(cacheKey, false, &cached) {
 		c.JSON(http.StatusOK, cached)
-		callLog.Save("命中缓存", "success", nil)
+		callLog.Save("命中缓存", "success", map[string]any{"cache_hit": true})
 		return
 	}
 	id, created := service.NewID("chatcmpl-"), time.Now().Unix()
@@ -229,6 +229,7 @@ func (h *AIHandler) responses(c *gin.Context) {
 		body["model"] = model
 	}
 	messages := protocol.MessagesFromInput(body["input"], body["instructions"])
+	question := protocol.InputQuestion(body["input"])
 	if err := decodeMessageImages(c, messages, h.resolver); err != nil {
 		writeError(c, http.StatusBadRequest, err)
 		return
@@ -245,8 +246,7 @@ func (h *AIHandler) responses(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, errors.New("input text is required for web_search"))
 		return
 	}
-	requestData, _ := json.Marshal(messages)
-	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "Responses", string(requestData), time.Now())
+	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "Responses", question, time.Now())
 	if imageGenerationRequested(body["tools"]) {
 		id, created := service.NewID("resp_"), time.Now().Unix()
 		request := imageRequestFromMessages(messages, model, body, requestBaseURL(c))
@@ -286,7 +286,7 @@ func (h *AIHandler) responses(c *gin.Context) {
 				}
 				c.Writer.WriteString("data: [DONE]\n\n")
 				c.Writer.Flush()
-				callLog.Save("命中缓存", "success", nil)
+				callLog.Save("命中缓存", "success", map[string]any{"cache_hit": true})
 				return
 			}
 		}
@@ -369,7 +369,7 @@ func (h *AIHandler) responses(c *gin.Context) {
 		var cached gin.H
 		if h.service.CachedProtocol(cacheKey, false, &cached) {
 			c.JSON(http.StatusOK, cached)
-			callLog.Save("命中缓存", "success", nil)
+			callLog.Save("命中缓存", "success", map[string]any{"cache_hit": true})
 			return
 		}
 	}
@@ -399,6 +399,7 @@ func (h *AIHandler) messages(c *gin.Context) {
 	if model == "" {
 		model = "auto"
 	}
+	question := protocol.SearchQuery(mapMessages(body["messages"]))
 	messages := protocol.AnthropicMessages(body["messages"], body["system"])
 	if err := decodeMessageImages(c, messages, h.resolver); err != nil {
 		writeError(c, http.StatusBadRequest, err)
@@ -408,8 +409,7 @@ func (h *AIHandler) messages(c *gin.Context) {
 	messages = protocol.WithToolPrompt(messages, body["tools"], body["tool_choice"])
 	stream, _ := body["stream"].(bool)
 	id := service.NewID("msg_")
-	requestData, _ := json.Marshal(messages)
-	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "Messages", string(requestData), time.Now())
+	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "Messages", question, time.Now())
 	if stream {
 		startSSE(c)
 		writeAnthropic(c, "message_start", gin.H{"type": "message_start", "message": gin.H{"id": id, "type": "message", "role": "assistant", "content": []any{}, "model": model, "stop_reason": nil, "usage": gin.H{"input_tokens": service.CountMessageTokens(messages, model), "output_tokens": 0}}})

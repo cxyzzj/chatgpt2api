@@ -21,6 +21,7 @@ const CodexClientVersion = "0.171.0"
 const codexUserAgent = "codex_cli_rs/" + CodexClientVersion + " (Windows 11; x86_64)"
 
 type CodexAPI struct {
+	UsageSink    UsageSink
 	token        string
 	accountID    string
 	baseurl      string
@@ -89,20 +90,39 @@ func (c *CodexAPI) StartImageGen(ctx context.Context, prompt string, model strin
 // 新版本把结果放在 response.output_item.done 的 image_generation_call 里，
 // 也可能在 response.completed 的 output 数组里返回。
 func (c *CodexAPI) ReadImage(reader io.Reader) ([]byte, error) {
+	var pending []byte
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
+	var last Usage
+	var reported bool
+	defer func() {
+		if reported {
+			c.UsageSink(last)
+		}
+	}()
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
 		raw := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if raw == "" || raw == "[DONE]" {
+		if raw == "[DONE]" {
+			break
+		}
+		if raw == "" {
 			continue
 		}
 		var event map[string]any
 		if json.Unmarshal([]byte(raw), &event) != nil {
 			continue
+		}
+		if c.UsageSink != nil {
+			if usage, ok := eventUsage(event); ok {
+				last, reported = usage, true
+			}
+		}
+		if pending != nil && event["type"] == "response.completed" {
+			return pending, nil
 		}
 		if message, ok := event["error"].(map[string]any); ok {
 			return nil, parseCodexStreamError(message)
@@ -125,7 +145,10 @@ func (c *CodexAPI) ReadImage(reader io.Reader) ([]byte, error) {
 		case "response.output_item.done":
 			item, _ := event["item"].(map[string]any)
 			if data, ok := decodeCodexImageItem(item); ok {
-				return data, nil
+				if c.UsageSink == nil {
+					return data, nil
+				}
+				pending = data
 			}
 		case "response.completed":
 			response, _ := event["response"].(map[string]any)
@@ -137,6 +160,9 @@ func (c *CodexAPI) ReadImage(reader io.Reader) ([]byte, error) {
 				}
 			}
 		}
+	}
+	if pending != nil {
+		return pending, nil
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err

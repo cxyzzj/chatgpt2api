@@ -44,6 +44,15 @@ func (h *AuthHandler) list(c *gin.Context) {
 		return
 	}
 	plans, err := h.service.AvailablePlans(c.Request.Context(), items)
+	if c.Query("employees") == "1" {
+		assigned := make([]repository.APIKey, 0, len(items))
+		for _, item := range items {
+			if item.EmployeeID != "" {
+				assigned = append(assigned, item)
+			}
+		}
+		items = assigned
+	}
 	writeResult(c, gin.H{"items": toAPIKeyResponses(items), "plans": plans}, err)
 }
 
@@ -53,7 +62,7 @@ func (h *AuthHandler) create(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, errors.New("请求参数格式不正确"))
 		return
 	}
-	item, err := h.service.Create(c.Request.Context(), body.Name, body.Key, body.Plan, body.Route)
+	item, err := h.service.CreateForEmployee(c.Request.Context(), body.Name, body.Key, body.Plan, body.Route, body.EmployeeID)
 	if err != nil {
 		writeError(c, http.StatusBadRequest, err)
 		return
@@ -64,7 +73,9 @@ func (h *AuthHandler) create(c *gin.Context) {
 		return
 	}
 	plans, err := h.service.AvailablePlans(c.Request.Context(), items)
-	writeResult(c, gin.H{"item": toAPIKeyResponse(item), "items": toAPIKeyResponses(items), "plans": plans}, err)
+	issued := toAPIKeyResponse(item)
+	issued.Key = item.Key
+	writeResult(c, gin.H{"item": issued, "items": toAPIKeyResponses(items), "plans": plans}, err)
 }
 
 func (h *AuthHandler) update(c *gin.Context) {
@@ -115,7 +126,10 @@ func (h *AuthHandler) delete(c *gin.Context) {
 }
 
 func toAPIKeyResponse(item repository.APIKey) APIKeyResponse {
-	return APIKeyResponse{ID: item.ID, Name: item.Name, Role: item.Role, Key: item.Key, Plan: service.SplitPlans(item.Plan), Route: service.SplitRoutes(item.Route), Enabled: item.Enabled, CreatedAt: item.CreatedAt, LastUsedAt: item.LastUsedAt}
+	if item.EmployeeID != "" {
+		item.Key = ""
+	}
+	return APIKeyResponse{EmployeeID: item.EmployeeID, ID: item.ID, Name: item.Name, Role: item.Role, Key: item.Key, Plan: service.SplitPlans(item.Plan), Route: service.SplitRoutes(item.Route), Enabled: item.Enabled, CreatedAt: item.CreatedAt, LastUsedAt: item.LastUsedAt}
 }
 
 func toAPIKeyResponses(items []repository.APIKey) []APIKeyResponse {
@@ -127,6 +141,7 @@ func toAPIKeyResponses(items []repository.APIKey) []APIKeyResponse {
 }
 
 type APIKeyResponse struct {
+	EmployeeID string     `json:"employee_id"`
 	ID         string     `json:"id"`
 	Name       string     `json:"name"`
 	Role       string     `json:"role"`
@@ -138,10 +153,11 @@ type APIKeyResponse struct {
 	LastUsedAt *time.Time `json:"last_used_at"`
 }
 type CreateAPIKeyRequest struct {
-	Name  string   `json:"name"`
-	Key   string   `json:"key"`
-	Plan  []string `json:"plan"`
-	Route []string `json:"route"`
+	EmployeeID string   `json:"employee_id"`
+	Name       string   `json:"name"`
+	Key        string   `json:"key"`
+	Plan       []string `json:"plan"`
+	Route      []string `json:"route"`
 }
 type UpdateAPIKeyRequest struct {
 	Name    *string  `json:"name"`

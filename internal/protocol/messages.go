@@ -164,3 +164,24 @@ func contentText(value any) string {
 	}
 	return ""
 }
+
+// InputQuestion extracts the latest user text before function outputs are converted to user messages.
+func InputQuestion(input any) string {
+	if items, ok := input.([]any); ok && !responseParts(items) {
+		for i := len(items) - 1; i >= 0; i-- {
+			item, _ := items[i].(map[string]any)
+			if kind, _ := item["type"].(string); kind != "" && kind != "message" {
+				continue
+			}
+			if role, _ := item["role"].(string); role != "" && role != "user" {
+				continue
+			}
+			return contentText(item["content"])
+		}
+		return ""
+	}
+	if item, ok := input.(map[string]any); ok && item["type"] == "function_call_output" {
+		return ""
+	}
+	return SearchQuery(MessagesFromInput(input, nil))
+}

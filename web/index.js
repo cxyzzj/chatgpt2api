@@ -2577,6 +2577,97 @@ Alpine.data("accounts", () => {
   };
 });
 
+/* ---------- 页面：员工 ---------- */
+const usageLabels = { actual: "上游实报", estimated: "本地估算", unknown: "未提供", cache: "缓存命中" };
+Alpine.data("employees", () => ({
+  items: [], usage: [], keys: [], plans: DEFAULT_KEY_PLANS, range: [], query: "", loading: false,
+  form: null, issuing: null, issued: "", saving: false, selected: null, tab: "models",
+  logs: [], page: 1, size: 20, total: 0, fetching: false, revision: 0,
+  statusLabel: status => LOG_STATUS[status]?.label || status,
+  label: source => usageLabels[source] || "未提供",
+  get dates() {
+    const [start_date, end_date] = this.range;
+    return start_date && end_date ? { start_date, end_date } : {};
+  },
+  get rows() {
+    return this.items.filter(e => [e.name, e.number, e.department].some(v => v.includes(this.query.trim()))).map(e => {
+      const usage = this.usage.filter(u => u.employee_id === e.id);
+      const sum = (field, source) => usage.reduce((n, u) => n + (!source || u.source === source ? u[field] : 0), 0);
+      return { ...e, usage, actual: sum("total_tokens", "actual"), estimated: sum("total_tokens", "estimated"),
+        unknown: sum("calls", "unknown"), calls: sum("calls"), images: sum("images"),
+        assigned: this.keys.filter(k => k.employee_id === e.id),
+        keyCount: this.keys.filter(k => k.employee_id === e.id && k.enabled).length };
+    }).sort((a,b) => b.actual - a.actual || b.calls - a.calls);
+  },
+  init() { this.load(); },
+  async load() {
+    const rev = ++this.revision;
+    this.loading = true;
+    try {
+      const [people, keys] = await Promise.all([api("/api/employees?" + new URLSearchParams(this.dates)), api("/api/auth/users?employees=1")]);
+      if (rev !== this.revision) return;
+      this.items = people.items ?? [];
+      this.usage = people.usage ?? [];
+      this.keys = keys.items ?? [];
+      this.plans = keys.plans;
+    } catch (error) { toast(error.message); }
+    finally { if (rev === this.revision) this.loading = false; }
+  },
+  edit(e) {
+    this.form = e ? { id: e.id, number: e.number, name: e.name, department: e.department, daily: e.daily, monthly: e.monthly }
+      : { number: "", name: "", department: "", daily: 0, monthly: 0 };
+  },
+  async save(data) {
+    this.saving = true;
+    try {
+      const employee = await api("/api/employees" + (data.id ? "/" + data.id : ""), { method: "POST", body: data });
+      this.form = null;
+      await this.load();
+      if (!data.id) this.issue(employee);
+    } catch (error) { toast(error.message); }
+    finally { this.saving = false; }
+  },
+  issue(e) {
+    this.issued = "";
+    this.issuing = { employee_id: e.id, name: e.name + "-" + e.number + "-" + Date.now().toString().slice(-6), plan: ["free"], route: ["web"] };
+  },
+  async generate() {
+    this.saving = true;
+    try {
+      const data = await api("/api/auth/users", { method: "POST", body: this.issuing });
+      this.issued = data.item.key;
+      this.keys = data.items ?? [];
+    } catch (error) { toast(error.message); }
+    finally { this.saving = false; }
+  },
+  async toggleKey(key, enabled) {
+    this.saving = true;
+    try {
+      await api("/api/auth/users/" + key.id, { method: "POST", body: { enabled } });
+      key.enabled = enabled;
+    } catch (error) { toast(error.message); }
+    finally { this.saving = false; }
+  },
+  async show(e, tab) {
+    this.selected = e;
+    this.tab = tab;
+    if (tab !== "logs") return;
+    await this.loadLogs(1, this.size);
+  },
+  async loadLogs(page, size) {
+    this.logs = [];
+    this.page = page;
+    this.size = size;
+    this.fetching = true;
+    const rev = ++this.revision;
+    try {
+      const data = await api("/api/employees/" + this.selected.id + "/logs?" + new URLSearchParams({ ...this.dates, page, page_size: size }));
+      if (rev === this.revision) { this.logs = data.items; this.total = data.total; }
+    } catch (error) { toast(error.message); }
+    finally { if (rev === this.revision) this.fetching = false; }
+  },
+}));
+
 /* ---------- 页面：keys ---------- */
 const DEFAULT_KEY_PLANS = ["free", "plus", "team", "pro", "self_serve_business_prolite"];
 const PLAN_LABELS = {
@@ -2675,13 +2766,13 @@ Alpine.data("keys", () => ({
   openForm(item) {
     const plan = Array.isArray(item?.plan) && item.plan.length ? [...item.plan] : ["free"];
     const route = Array.isArray(item?.route) && item.route.length ? [...item.route] : ["web"];
-    this.form = { open: true, id: item?.id ?? "", name: item?.name ?? "", key: item?.key ?? "", plan, route, error: "", saving: false };
+    this.form = { open: true, employee: item?.employee_id, id: item?.id ?? "", name: item?.name ?? "", key: item?.key ?? "", plan, route, error: "", saving: false };
   },
 
   async save() {
     this.form.saving = true;
     try {
-      const body = { name: this.form.name, key: this.form.key, plan: this.form.plan, route: this.form.route };
+      const body = { name: this.form.name, key: this.form.employee ? undefined : this.form.key, plan: this.form.plan, route: this.form.route };
       this.applyResponse(await api(this.form.id ? `/api/auth/users/${this.form.id}` : "/api/auth/users", { method: "POST", body }));
       this.form.open = false;
     } catch (error) {
@@ -2848,7 +2939,8 @@ const LOG_FIELDS = {
   key_id: "令牌 ID",
   key_name: "令牌名称",
   model: "模型",
-  request_text: "请求内容",
+  request_text: "员工问题", employee_name: "员工", employee_id: "员工 ID", usage_source: "用量来源",
+  input_tokens: "输入 Token", output_tokens: "输出 Token", total_tokens: "总 Token",
   role: "角色",
   stage: "当前阶段",
   started_at: "开始时间",
@@ -3174,6 +3266,7 @@ const routes = {
   "/overview": { page: "overview", role: ADMIN },
   "/chat": { page: "chat" },
   "/accounts": { page: "accounts", role: ADMIN },
+  "/employees": { page: "employees", role: ADMIN },
   "/keys": { page: "keys", role: ADMIN },
   "/gallery": { page: "gallery", role: ADMIN },
   "/logs": { page: "logs", role: ADMIN },
@@ -3187,6 +3280,7 @@ const adminNav = [
   { group: "管理" },
   { path: "/overview", label: "概览", icon: "layout-dashboard" },
   { path: "/accounts", label: "号池", icon: "users-round" },
+  { path: "/employees", label: "员工", icon: "users-round" },
   { path: "/keys", label: "密钥", icon: "key-round" },
   { path: "/gallery", label: "图库", icon: "images" },
   { path: "/logs", label: "日志", icon: "scroll-text" },

@@ -1112,6 +1112,138 @@
     </div>
   </template>
 
+  <template id="page-employees">
+    <div class="page" x-data="employees">
+      <div class="page-head">
+        <h1 class="title-page">员工</h1>
+        <div class="row">
+          <input type="search" class="input input-sm" placeholder="姓名、工号或部门" x-model="query">
+          <ui-date class="logs-range" mode="range" placeholder="全部日期" x-model="range" @input="$nextTick(() => load())"></ui-date>
+          <button class="btn btn-sm" @click="load()" :disabled="loading">刷新</button>
+          <button class="btn btn-sm btn-primary" @click="edit()"><ui-icon name="plus" class="icon-sm"></ui-icon>新增员工</button>
+        </div>
+      </div>
+      <section class="panel panel-flush">
+        <div class="table-wrap">
+          <table class="table table-sm">
+            <thead><tr><th>姓名</th><th>工号</th><th>部门</th><th>已启用密钥</th><th>调用次数</th><th>实际 Token</th><th>估算 Token</th><th>用量未知次数</th><th>图片数</th><th>启用</th><th class="col-actions">操作</th></tr></thead>
+            <tbody>
+              <template x-for="e in rows" :key="e.id">
+                <tr>
+                  <td><button class="btn btn-ghost btn-sm" @click="show(e,'models')" :disabled="loading" x-text="e.name"></button></td>
+                  <td x-text="e.number"></td><td x-text="e.department || '—'"></td>
+                  <td x-text="e.keyCount"></td><td x-text="$num(e.calls)"></td>
+                  <td class="num" x-text="$num(e.actual)"></td><td class="num text-muted" x-text="$num(e.estimated)"></td>
+                  <td x-text="e.unknown"></td><td x-text="e.images"></td>
+                  <td><input type="checkbox" class="toggle toggle-sm" :checked="e.enabled" :disabled="saving" :aria-label="'启用'+e.name" @change="save({id:e.id, enabled:$event.target.checked}); $event.target.checked=e.enabled"></td>
+                  <td class="col-actions">
+                    <button class="btn btn-ghost btn-sm" @click="show(e,'models')" :disabled="loading">用量</button>
+                    <button class="btn btn-ghost btn-sm" @click="show(e,'logs')" :disabled="loading">日志</button>
+                    <button class="btn btn-ghost btn-sm" @click="issue(e)" :disabled="!e.enabled">发密钥</button>
+                    <button class="btn btn-ghost btn-sm" @click="edit(e)">编辑</button>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+        <div class="center-fill" x-show="loading"><span class="loading loading-spinner loading-xs"></span></div>
+        <div class="empty" x-show="!loading && !rows.length"><ui-icon name="users-round"></ui-icon><span x-text="query ? '没有匹配的员工' : '暂无员工'"></span></div>
+      </section>
+      <dialog class="modal" x-effect="form ? $el.showModal() : $el.close()" @close="form=null">
+        <template x-if="form">
+          <form class="modal-box vstack" @submit.prevent="save(form)">
+            <h3 class="modal-title" x-text="form.id ? '编辑员工' : '新增员工'"></h3>
+            <label class="field">姓名<input class="input input-sm" required maxlength="128" x-model="form.name"></label>
+            <label class="field">工号<input class="input input-sm" required maxlength="64" x-model="form.number"></label>
+            <label class="field">部门<input class="input input-sm" maxlength="128" x-model="form.department"></label>
+            <label class="field">每日实际 Token 限额<input class="input input-sm" type="number" min="0" max="9007199254740991" required x-model.number="form.daily"></label>
+            <label class="field">每月实际 Token 限额<input class="input input-sm" type="number" min="0" max="9007199254740991" required x-model.number="form.monthly"></label>
+            <div class="alert alert-soft alert-warning">0 表示不限。仅累计上游实报的 Token，达到限额后拦截新请求。估算与未知用量不扣额度。</div>
+            <div class="modal-action"><button type="button" class="btn btn-sm" @click="form=null">取消</button><button class="btn btn-sm btn-primary" :disabled="saving" x-text="form.id ? '保存' : '保存并配置密钥'"></button></div>
+          </form>
+        </template>
+      </dialog>
+      <dialog class="modal" x-effect="issuing ? $el.showModal() : $el.close()" @close="issuing=null; issued=''" @cancel="if(saving) $event.preventDefault()">
+        <template x-if="issuing">
+          <form class="modal-box vstack" @submit.prevent="if(!issued) generate()">
+            <h3 class="modal-title">分发员工密钥</h3>
+            <div class="vstack" x-show="!issued">
+              <label class="field">密钥名称<input class="input input-sm" required maxlength="255" x-model="issuing.name"></label>
+              <div class="field">订阅等级<ui-select multiple aria-label="订阅等级" x-model="issuing.plan">
+                <template x-for="p in plans" :key="p"><option :value="p" x-text="p"></option></template>
+              </ui-select></div>
+              <div class="field">线路<ui-select multiple aria-label="线路" x-model="issuing.route"><option value="web">Web</option><option value="codex">Codex</option></ui-select></div>
+            </div>
+            <div class="vstack" x-show="issued">
+              <div class="alert alert-soft alert-warning">密钥仅显示一次，请先复制再关闭。</div>
+              <span class="mono copyable employee-question" @click="$copy(issued)" x-text="issued"></span>
+              <button type="button" class="btn btn-sm btn-primary" @click="$copy(issued)">复制密钥</button>
+            </div>
+            <div class="modal-action"><button type="button" class="btn btn-sm" :disabled="saving" @click="issuing=null">关闭</button><button class="btn btn-sm btn-primary" x-show="!issued" :disabled="saving || !issuing.plan.length || !issuing.route.length">生成密钥</button></div>
+          </form>
+        </template>
+      </dialog>
+      <dialog class="modal" x-effect="selected ? $el.showModal() : $el.close()" @close="selected=null; logs=[]">
+        <template x-if="selected">
+          <div class="modal-box modal-wide vstack">
+            <div class="modal-head">
+              <h3 class="modal-title" x-text="selected.name+' · '+selected.number"></h3>
+              <div class="tabs tabs-box tabs-sm">
+                <button class="tab" :class="{'tab-active':tab==='models'}" @click="tab='models'">模型用量</button>
+                <button class="tab" :class="{'tab-active':tab==='logs'}" @click="show(selected,'logs')">调用日志</button>
+                <button class="tab" :class="{'tab-active':tab==='keys'}" @click="tab='keys'">员工密钥</button>
+              </div>
+              <button class="btn btn-ghost btn-sm btn-square tooltip" aria-label="关闭" data-tip="关闭" @click="selected=null"><ui-icon name="x" class="icon-sm"></ui-icon></button>
+            </div>
+            <div class="row text-muted" x-text="(range.join(' 至 ') || '全部日期')+' · 实际 '+$num(selected.actual)+' Token · 估算 '+$num(selected.estimated)+' Token'"></div>
+            <div class="table-wrap" x-show="tab==='models'">
+              <table class="table table-sm">
+                <thead><tr><th>模型</th><th>来源</th><th>调用</th><th>失败</th><th>输入</th><th>输出</th><th>总 Token</th><th>图片</th></tr></thead>
+                <tbody><template x-for="u in selected.usage" :key="u.model+'-'+u.source">
+                  <tr><td x-text="u.model"></td><td x-text="label(u.source)"></td><td x-text="u.calls"></td><td x-text="u.failed"></td>
+                    <template x-for="k in ['input_tokens','output_tokens','total_tokens']" :key="k"><td x-text="u.source==='unknown' ? '—' : $num(u[k])"></td></template>
+                    <td x-text="u.images"></td></tr>
+                </template></tbody>
+              </table>
+              <div class="empty" x-show="!selected.usage.length"><ui-icon name="gauge"></ui-icon>暂无用量</div>
+            </div>
+            <div class="table-wrap" x-show="tab==='keys'">
+              <table class="table table-sm">
+                <thead><tr><th>密钥名称</th><th>订阅等级</th><th>线路</th><th>最近使用</th><th>启用</th></tr></thead>
+                <tbody><template x-for="k in selected.assigned" :key="k.id">
+                  <tr><td x-text="k.name"></td><td x-text="k.plan.join('、')"></td><td x-text="k.route.join('、')"></td>
+                    <td x-text="$time(k.last_used_at)"></td>
+                    <td><input type="checkbox" class="toggle toggle-sm" :aria-label="'启用'+k.name" :checked="k.enabled" :disabled="saving" @change="toggleKey(k,$event.target.checked); $event.target.checked=k.enabled"></td>
+                  </tr>
+                </template></tbody>
+              </table>
+              <div class="empty" x-show="!selected.assigned.length"><ui-icon name="key-round"></ui-icon>暂无员工密钥</div>
+            </div>
+            <div class="vstack" x-show="tab==='logs'">
+              <span class="loading loading-spinner loading-xs" x-show="fetching"></span>
+              <template x-for="entry in logs" :key="entry.id">
+                <section class="panel vstack">
+                  <div class="row">
+                    <span class="badge badge-sm badge-soft" x-text="statusLabel(entry.detail.status)"></span>
+                    <span x-text="$time(entry.time)"></span><strong x-text="entry.detail.model"></strong>
+                    <span x-text="entry.detail.key_name"></span>
+                    <span x-text="label(entry.detail.usage_source)+(entry.detail.usage_source && entry.detail.usage_source!=='unknown' ? ' '+$num(entry.detail.total_tokens)+' Token' : '')"></span>
+                  </div>
+                  <span class="text-muted" x-text="entry.detail.endpoint+' · '+$duration(entry.detail.duration_ms)"></span>
+                  <div class="employee-question" x-text="entry.detail.request_text || '无文本问题'"></div>
+                  <span class="text-danger" x-show="entry.detail.error" x-text="entry.detail.error"></span>
+                </section>
+              </template>
+              <div class="empty" x-show="!fetching && !logs.length"><ui-icon name="scroll-text"></ui-icon>暂无调用日志</div>
+              <ui-pager x-show="total>size" :page="page" :size="size" :total="total" @change="loadLogs($event.detail.page,$event.detail.size)"></ui-pager>
+            </div>
+          </div>
+        </template>
+      </dialog>
+    </div>
+  </template>
+
   <template id="page-keys">
     <div class="page" x-data="keys">
       <div class="page-head">
@@ -1135,7 +1267,7 @@
               <template x-for="item in paged" :key="item.id">
                 <tr>
                   <td class="text-strong" x-text="item.name || '—'"></td>
-                  <td><span class="mono copyable" title="点击复制" x-text="item.key" @click="$copy(item.key)"></span></td>
+                  <td><span x-show="item.employee_id" class="text-muted">员工密钥 · 已隐藏</span><span x-show="!item.employee_id" class="mono copyable" title="点击复制" x-text="item.key" @click="$copy(item.key)"></span></td>
                   <td>
                     <div class="plan-badges">
                       <template x-for="plan in item.plan" :key="plan">
@@ -1169,8 +1301,8 @@
             <input id="key-name" class="input input-sm" x-model="form.name" placeholder="用于区分使用者">
           </div>
           <div class="field">
-            <label class="field-label" for="key-value">密钥</label>
-            <input id="key-value" class="input input-sm mono" :class="{ 'input-error': form.error }" x-model="form.key" placeholder="登录与调用时使用" @input="form.error = ''">
+            <label x-show="!form.employee" class="field-label" for="key-value">密钥</label>
+            <input x-show="!form.employee" id="key-value" class="input input-sm mono" :class="{ 'input-error': form.error }" x-model="form.key" placeholder="登录与调用时使用" @input="form.error = ''">
             <span class="field-error" x-show="form.error" x-text="form.error"></span>
           </div>
           <div class="field">
@@ -1187,7 +1319,7 @@
           </div>
           <div class="modal-action">
             <button type="button" class="btn btn-sm" @click="form.open = false">取消</button>
-            <button type="submit" class="btn btn-sm btn-primary" :disabled="!form.key || !form.plan.length || !form.route.length || form.saving"><span class="loading loading-spinner loading-xs" x-show="form.saving"></span>保存</button>
+            <button type="submit" class="btn btn-sm btn-primary" :disabled="(!form.employee && !form.key) || !form.plan.length || !form.route.length || form.saving"><span class="loading loading-spinner loading-xs" x-show="form.saving"></span>保存</button>
           </div>
         </form>
         <form method="dialog" class="modal-backdrop"><button>关闭</button></form>

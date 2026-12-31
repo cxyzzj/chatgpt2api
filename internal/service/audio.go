@@ -78,6 +78,7 @@ func (s *AudioService) Speech(ctx context.Context, request SpeechRequest, callLo
 	}
 	cacheKey := request.Input + "\x00" + voice + "\x00" + request.Format
 	if data, contentType, ok := s.cachedSpeech(cacheKey); ok {
+		callLog.Update(map[string]any{"cache_hit": true})
 		callLog.Add("命中语音缓存", nil)
 		return data, contentType, nil
 	}
@@ -93,7 +94,7 @@ func (s *AudioService) Speech(ctx context.Context, request SpeechRequest, callLo
 		callLog.Update(map[string]any{"account_email": *account.Email})
 	}
 	callLog.Add("已选择上游账号", map[string]any{"account_email": account.Email})
-	client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID)
+	client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID).WithUsage(callLog.usageSink())
 	started := time.Now()
 	data, contentType, err := client.Speak(ctx, request.Input, voice, request.Format)
 	if err != nil {
@@ -118,6 +119,6 @@ func (s *AudioService) Transcribe(ctx context.Context, data []byte, filename str
 		callLog.Update(map[string]any{"account_email": *account.Email})
 	}
 	callLog.Add("已选择上游账号", map[string]any{"account_email": account.Email})
-	client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID)
+	client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID).WithUsage(callLog.usageSink())
 	return client.Transcribe(ctx, data, filename, contentType)
 }

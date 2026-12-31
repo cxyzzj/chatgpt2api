@@ -2,13 +2,16 @@ package repository
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"time"
 
 	"gorm.io/gorm"
 )
 
 type APIKey struct {
+	EmployeeID string    `gorm:"size:32;not null;default:''"`
 	ID         string    `gorm:"type:varchar(32);primaryKey"`
 	Name       string    `gorm:"type:varchar(255);not null;uniqueIndex:api_key_role_name"`
 	Role       string    `gorm:"type:varchar(16);not null;uniqueIndex:api_key_role_name"`
@@ -22,9 +25,14 @@ type APIKey struct {
 
 func (APIKey) TableName() string { return "api_keys" }
 
+// Employee keys are random bearer secrets. Legacy unassigned keys retain their existing storage format.
+func EmployeeKeyDigest(key string) string {
+	return fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(key)))
+}
+
 func (r *Repository) APIKeyByValue(ctx context.Context, key string) (APIKey, error) {
 	var item APIKey
-	if err := r.db.WithContext(ctx).Where("key = ? AND enabled = ?", key, true).First(&item).Error; err != nil {
+	if err := r.db.WithContext(ctx).Where("enabled = ? AND ((employee_id = ? AND key = ?) OR (employee_id <> ? AND key = ?))", true, "", key, "", EmployeeKeyDigest(key)).First(&item).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return APIKey{}, ErrNotFound
 		}
@@ -55,7 +63,7 @@ func (r *Repository) APIKeyByID(ctx context.Context, id string) (APIKey, error) 
 }
 
 func (r *Repository) APIKeyExists(ctx context.Context, key string, excludeID string) (bool, error) {
-	db := r.db.WithContext(ctx).Model(&APIKey{}).Where("key = ?", key)
+	db := r.db.WithContext(ctx).Model(&APIKey{}).Where("key IN ?", []string{key, EmployeeKeyDigest(key)})
 	if excludeID != "" {
 		db = db.Where("id <> ?", excludeID)
 	}

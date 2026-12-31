@@ -2613,3 +2613,5 @@ button.nav-item {
     flex: none;
   }
 }
+
+.employee-question { white-space: pre-wrap; overflow-wrap: anywhere; }

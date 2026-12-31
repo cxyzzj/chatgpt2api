@@ -137,10 +137,16 @@ func (u *OpenAIBackendAPI) Transcribe(ctx context.Context, data []byte, filename
 		}
 		defer response.Body.Close()
 		var payload struct {
-			Text string `json:"text"`
+			Text  string         `json:"text"`
+			Usage map[string]any `json:"usage"`
 		}
 		if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
 			return err
+		}
+		if u.UsageSink != nil {
+			if usage, ok := eventUsage(map[string]any{"usage": payload.Usage}); ok {
+				u.UsageSink(usage)
+			}
 		}
 		transcript = payload.Text
 		return nil
